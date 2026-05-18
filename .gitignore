@@ -1,16 +1,18 @@
-# User-supplied data lists and metadata (paths inside differ per machine)
-panda70m_train.txt
-panda70m_eval.txt
-data/panda70m_metadata_captioned.jsonl
-data/preprocessing/results/metadata_train_81.jsonl
-data/preprocessing/results/metadata_eval_81.jsonl
+# User-supplied data lists/metadata (paths inside differ per machine)
+# 대용량 train 파일은 GitHub 100MB 한도 초과 → repo 에서 제외, 사용자 환경에 별도 배치
+panda70m_train.txt                                       # 357 MB
+data/panda70m_metadata_captioned.jsonl                   # 576 MB
+data/preprocessing/results/metadata_train_81.jsonl       # 5.0 GB
+# eval 파일들은 포맷 reference 용으로 repo 에 포함 (10 MB 이하)
+# panda70m_eval.txt — included
+# data/preprocessing/results/metadata_eval_81.jsonl — included
 
 # Downloaded model checkpoints
 checkpoints
 checkpoints/
 
 # DiT-specific intermediate artifacts (output of VAE training / latent stats)
-results/
+/results/
 scripts/zmain_stats_*.json
 
 # wandb + training output (regenerated on each run)
