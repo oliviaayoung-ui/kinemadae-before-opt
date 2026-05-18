@@ -1,0 +1,39 @@
+# User-supplied data lists and metadata (paths inside differ per machine)
+panda70m_train.txt
+panda70m_eval.txt
+data/panda70m_metadata_captioned.jsonl
+data/preprocessing/results/metadata_train_81.jsonl
+data/preprocessing/results/metadata_eval_81.jsonl
+
+# Downloaded model checkpoints
+checkpoints
+checkpoints/
+
+# DiT-specific intermediate artifacts (output of VAE training / latent stats)
+results/
+scripts/zmain_stats_*.json
+
+# wandb + training output (regenerated on each run)
+wandb/
+*.ckpt
+*.safetensors
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Conda env created by setup_env.sh (if any local one)
+.venv/
+
+# Caches
+.cache/
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo

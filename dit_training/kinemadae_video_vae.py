@@ -1,0 +1,629 @@
+# [Source: DiffSynth-Studio] diffsynth/models/wan_video_vae.py — WanVideoVAE 클래스
+# [Modified - oliviaa] KinemaDAE의 WanVAE_ 통합 + 체크포인트 로딩 지원.
+# 모든 수정 사항은 [Modified - oliviaa] 또는 [NEW - oliviaa]로 표시.
+import logging
+import os
+import sys
+
+import torch
+import torch.nn as nn
+from einops import repeat, rearrange
+from tqdm import tqdm
+
+# ---------------------------------------------------------------------------
+# [NEW - oliviaa] KinemaDAE 모듈 import (ae_training/ 폴더에서 import)
+# ---------------------------------------------------------------------------
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_AE_TRAINING_ROOT = os.path.join(_REPO_ROOT, "ae_training")
+if _AE_TRAINING_ROOT not in sys.path:
+    sys.path.insert(0, _AE_TRAINING_ROOT)
+
+from kinemadae import WanVAE_  # noqa: E402
+from kinemadae_geoprior import _video_vae_geoprior  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# [NEW - oliviaa] compression factor 계산
+# ---------------------------------------------------------------------------
+@staticmethod
+def _compute_temporal_factor(temperal_downsample, add_encoder_stages):
+    """Temporal compression factor (원본 Wan=4, +downsample3d 1개=8)"""
+    tf = 1
+    for td in temperal_downsample:
+        if td:
+            tf *= 2
+    if add_encoder_stages:
+        for stage_cfg in add_encoder_stages:
+            if stage_cfg["mode"] in ("downsample3d", "downsample_temporal"):
+                tf *= 2
+    return tf
+
+
+@staticmethod
+def _compute_spatial_factor(dim_mult, add_encoder_stages):
+    """Spatial compression factor (원본 Wan=8, +downsample3d 1개=16)"""
+    sf = 2 ** (len(dim_mult) - 1)
+    if add_encoder_stages:
+        for stage_cfg in add_encoder_stages:
+            if stage_cfg["mode"] in ("downsample3d", "downsample2d"):
+                sf *= 2
+    return sf
+
+
+# ---------------------------------------------------------------------------
+# [Modified - oliviaa] KinemaDAEVideoVAE
+# 원본: DiffSynth-Studio의 WanVideoVAE (wan_video_vae.py:1058-1268)
+# 변경:
+#   - 클래스명: WanVideoVAE → KinemaDAEVideoVAE
+#   - 내부 모델: VideoVAE_ → KinemaDAE의 WanVAE_ (add_stages 지원)
+#   - upsampling_factor: 8 하드코딩 → 동적 계산
+#   - temporal_factor: 신규 속성 추가
+#   - single_encode: (mu, log_var) 반환 처리
+#   - tiled_encode/tiled_decode: temporal factor 하드코딩(4) → 동적
+# ---------------------------------------------------------------------------
+class KinemaDAEVideoVAE(nn.Module):
+
+    # [Modified - oliviaa] 원본: def __init__(self, z_dim=16):
+    # 변경: add_encoder_stages, add_decoder_stages 인자 추가
+    def __init__(self, z_dim=16, add_encoder_stages=None, add_decoder_stages=None):
+        super().__init__()
+
+        # [NEW - oliviaa] 기본값: downsample3d/upsample3d 1단계 추가
+        if add_encoder_stages is None:
+            add_encoder_stages = [{"mode": "downsample3d", "num_res_blocks": 2, "init": "pretrained_copy"}]
+        if add_decoder_stages is None:
+            add_decoder_stages = [{"mode": "upsample3d", "num_res_blocks": 2, "init": "pretrained_copy"}]
+        self.add_encoder_stages = add_encoder_stages
+        self.add_decoder_stages = add_decoder_stages
+
+        # --- 원본과 동일: latent normalisation ---
+        mean = [
+            -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+            0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921
+        ]
+        std = [
+            2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+            3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160
+        ]
+        # [NEW - oliviaa] register_buffer으로 등록해야 .to(device) 시 자동 이동
+        self.register_buffer('mean', torch.tensor(mean))
+        self.register_buffer('inv_std', torch.tensor([1.0 / s for s in std]))
+        # scale은 encode/decode 시 _get_scale(device)로 동적 조회
+        self.scale = None  # deprecated; use _get_scale(device) instead
+
+        # [Modified - oliviaa] 원본: self.model = VideoVAE_(z_dim=z_dim).eval().requires_grad_(False)
+        # 변경: KinemaDAE의 WanVAE_ 사용 (add_stages 지원)
+        _temperal_downsample = [False, True, True]
+        _dim_mult = [1, 2, 4, 4]
+        self.model = WanVAE_(
+            dim=96,
+            z_dim=z_dim,
+            dim_mult=_dim_mult,
+            num_res_blocks=2,
+            attn_scales=[],
+            temperal_downsample=_temperal_downsample,
+            dropout=0.0,
+            add_encoder_stages=add_encoder_stages,
+            add_decoder_stages=add_decoder_stages,
+        ).eval().requires_grad_(False)
+
+        # [Modified - oliviaa] 원본: self.upsampling_factor = 8 (하드코딩)
+        # 변경: add_stages에 따라 동적 계산
+        self.temporal_factor = _compute_temporal_factor(_temperal_downsample, add_encoder_stages)
+        self.upsampling_factor = _compute_spatial_factor(_dim_mult, add_encoder_stages)
+        self.z_dim = z_dim
+        self.latent_channels = z_dim  # DiT noise shape용
+
+    def _get_scale(self, device):
+        """[NEW - oliviaa] device에 맞는 scale [mean, inv_std] 반환."""
+        return [self.mean.to(device), self.inv_std.to(device)]
+
+    # --- 원본과 동일: build_1d_mask (wan_video_vae.py:1081-1087) ---
+    def build_1d_mask(self, length, left_bound, right_bound, border_width):
+        x = torch.ones((length,))
+        if not left_bound:
+            x[:border_width] = (torch.arange(border_width) + 1) / border_width
+        if not right_bound:
+            x[-border_width:] = torch.flip((torch.arange(border_width) + 1) / border_width, dims=(0,))
+        return x
+
+    # --- 원본과 동일: build_mask (wan_video_vae.py:1090-1100) ---
+    def build_mask(self, data, is_bound, border_width):
+        _, _, _, H, W = data.shape
+        h = self.build_1d_mask(H, is_bound[0], is_bound[1], border_width[0])
+        w = self.build_1d_mask(W, is_bound[2], is_bound[3], border_width[1])
+        h = repeat(h, "H -> H W", H=H, W=W)
+        w = repeat(w, "W -> H W", H=H, W=W)
+        mask = torch.stack([h, w]).min(dim=0).values
+        mask = rearrange(mask, "H W -> 1 1 1 H W")
+        return mask
+
+    # --- 원본 기반 + 2줄 수정: tiled_decode (wan_video_vae.py:1103-1152) ---
+    def tiled_decode(self, hidden_states, device, tile_size, tile_stride):
+        _, _, T, H, W = hidden_states.shape
+        size_h, size_w = tile_size
+        stride_h, stride_w = tile_stride
+
+        # Split tasks
+        tasks = []
+        for h in range(0, H, stride_h):
+            if (h-stride_h >= 0 and h-stride_h+size_h >= H): continue
+            for w in range(0, W, stride_w):
+                if (w-stride_w >= 0 and w-stride_w+size_w >= W): continue
+                h_, w_ = h + size_h, w + size_w
+                tasks.append((h, h_, w, w_))
+
+        data_device = "cpu"
+        computation_device = device
+
+        # [Modified - oliviaa] 원본: out_T = T * 4 - 3
+        out_T = T * self.temporal_factor - (self.temporal_factor - 1)
+        weight = torch.zeros((1, 1, out_T, H * self.upsampling_factor, W * self.upsampling_factor), dtype=hidden_states.dtype, device=data_device)
+        values = torch.zeros((1, 3, out_T, H * self.upsampling_factor, W * self.upsampling_factor), dtype=hidden_states.dtype, device=data_device)
+
+        for h, h_, w, w_ in tqdm(tasks, desc="VAE decoding"):
+            hidden_states_batch = hidden_states[:, :, :, h:h_, w:w_].to(computation_device)
+            hidden_states_batch = self.model.decode(hidden_states_batch, self._get_scale(computation_device)).to(data_device)
+
+            mask = self.build_mask(
+                hidden_states_batch,
+                is_bound=(h==0, h_>=H, w==0, w_>=W),
+                border_width=((size_h - stride_h) * self.upsampling_factor, (size_w - stride_w) * self.upsampling_factor)
+            ).to(dtype=hidden_states.dtype, device=data_device)
+
+            target_h = h * self.upsampling_factor
+            target_w = w * self.upsampling_factor
+            values[
+                :, :, :,
+                target_h:target_h + hidden_states_batch.shape[3],
+                target_w:target_w + hidden_states_batch.shape[4],
+            ] += hidden_states_batch * mask
+            weight[
+                :, :, :,
+                target_h: target_h + hidden_states_batch.shape[3],
+                target_w: target_w + hidden_states_batch.shape[4],
+            ] += mask
+        values = values / weight
+        values = values.clamp_(-1, 1)
+        return values
+
+    # --- 원본 기반 + 2줄 수정: tiled_encode (wan_video_vae.py:1155-1203) ---
+    def tiled_encode(self, video, device, tile_size, tile_stride):
+        _, _, T, H, W = video.shape
+        size_h, size_w = tile_size
+        stride_h, stride_w = tile_stride
+
+        # Split tasks
+        tasks = []
+        for h in range(0, H, stride_h):
+            if (h-stride_h >= 0 and h-stride_h+size_h >= H): continue
+            for w in range(0, W, stride_w):
+                if (w-stride_w >= 0 and w-stride_w+size_w >= W): continue
+                h_, w_ = h + size_h, w + size_w
+                tasks.append((h, h_, w, w_))
+
+        data_device = "cpu"
+        computation_device = device
+
+        # [Modified - oliviaa] 원본: out_T = (T + 3) // 4
+        out_T = (T + self.temporal_factor - 1) // self.temporal_factor
+        weight = torch.zeros((1, 1, out_T, H // self.upsampling_factor, W // self.upsampling_factor), dtype=video.dtype, device=data_device)
+        values = torch.zeros((1, self.z_dim, out_T, H // self.upsampling_factor, W // self.upsampling_factor), dtype=video.dtype, device=data_device)
+
+        for h, h_, w, w_ in tqdm(tasks, desc="VAE encoding"):
+            hidden_states_batch = video[:, :, :, h:h_, w:w_].to(computation_device)
+            # [Modified - oliviaa] 원본: hidden_states_batch = self.model.encode(...).to(data_device)
+            # 변경: KinemaDAE WanVAE_.encode()는 (mu, log_var) 반환
+            hidden_states_batch, _ = self.model.encode(hidden_states_batch, self._get_scale(computation_device))
+            hidden_states_batch = hidden_states_batch.to(data_device)
+
+            mask = self.build_mask(
+                hidden_states_batch,
+                is_bound=(h==0, h_>=H, w==0, w_>=W),
+                border_width=((size_h - stride_h) // self.upsampling_factor, (size_w - stride_w) // self.upsampling_factor)
+            ).to(dtype=video.dtype, device=data_device)
+
+            target_h = h // self.upsampling_factor
+            target_w = w // self.upsampling_factor
+            values[
+                :, :, :,
+                target_h:target_h + hidden_states_batch.shape[3],
+                target_w:target_w + hidden_states_batch.shape[4],
+            ] += hidden_states_batch * mask
+            weight[
+                :, :, :,
+                target_h: target_h + hidden_states_batch.shape[3],
+                target_w: target_w + hidden_states_batch.shape[4],
+            ] += mask
+        values = values / weight
+        return values
+
+    @property
+    def _dtype(self):
+        return next(self.model.parameters()).dtype
+
+    # --- 원본 기반 + 1줄 수정: single_encode (wan_video_vae.py:1206-1209) ---
+    def single_encode(self, video, device):
+        video = video.to(device=device, dtype=self._dtype)
+        # [Modified - oliviaa] 원본: x = self.model.encode(video, self.scale)
+        # 변경: KinemaDAE WanVAE_.encode()는 (mu, log_var) 반환
+        mu, _log_var = self.model.encode(video, self._get_scale(device))
+        return mu
+
+    # --- 원본과 동일: single_decode (wan_video_vae.py:1212-1215) ---
+    def single_decode(self, hidden_state, device):
+        hidden_state = hidden_state.to(device=device, dtype=self._dtype)
+        video = self.model.decode(hidden_state, self._get_scale(device))
+        return video.clamp_(-1, 1).float()
+
+    # --- 원본과 동일: encode (wan_video_vae.py:1218-1232) ---
+    def encode(self, videos, device, tiled=False, tile_size=(34, 34), tile_stride=(18, 16)):
+        videos = [video.to("cpu") for video in videos]
+        hidden_states = []
+        for video in videos:
+            video = video.unsqueeze(0)
+            if tiled:
+                tile_size = (tile_size[0] * self.upsampling_factor, tile_size[1] * self.upsampling_factor)
+                tile_stride = (tile_stride[0] * self.upsampling_factor, tile_stride[1] * self.upsampling_factor)
+                hidden_state = self.tiled_encode(video, device, tile_size, tile_stride)
+            else:
+                hidden_state = self.single_encode(video, device)
+            hidden_state = hidden_state.squeeze(0)
+            hidden_states.append(hidden_state)
+        hidden_states = torch.stack(hidden_states)
+        return hidden_states
+
+    # --- 원본과 동일: decode (wan_video_vae.py:1235-1247) ---
+    def decode(self, hidden_states, device, tiled=False, tile_size=(34, 34), tile_stride=(18, 16)):
+        hidden_states = [hidden_state.to("cpu") for hidden_state in hidden_states]
+        videos = []
+        for hidden_state in hidden_states:
+            hidden_state = hidden_state.unsqueeze(0)
+            if tiled:
+                video = self.tiled_decode(hidden_state, device, tile_size, tile_stride)
+            else:
+                video = self.single_decode(hidden_state, device)
+            video = video.squeeze(0)
+            videos.append(video)
+        videos = torch.stack(videos)
+        return videos
+
+    # --- 원본과 동일: encode_framewise (wan_video_vae.py:1250-1255) ---
+    def encode_framewise(self, videos, device):
+        hidden_states = []
+        for i in range(videos.shape[2]):
+            hidden_states.append(self.single_encode(videos[:, :, i:i+1], device))
+        hidden_states = torch.concat(hidden_states, dim=2)
+        return hidden_states
+
+    # --- 원본과 동일: decode_framewise (wan_video_vae.py:1258-1263) ---
+    def decode_framewise(self, hidden_states, device):
+        video = []
+        for i in range(hidden_states.shape[2]):
+            video.append(self.single_decode(hidden_states[:, :, i:i+1], device))
+        video = torch.concat(video, dim=2)
+        return video
+
+    # [Modified - oliviaa] 원본: return WanVideoVAEStateDictConverter()
+    @staticmethod
+    def state_dict_converter():
+        return KinemaDAEVideoVAEStateDictConverter()
+
+
+# ---------------------------------------------------------------------------
+# [Modified - oliviaa] State dict converter
+# 원본: WanVideoVAEStateDictConverter (wan_video_vae.py:1271-1282)
+# 변경: 클래스명 변경 + from_kinemadae() 메서드 추가
+# ---------------------------------------------------------------------------
+class KinemaDAEVideoVAEStateDictConverter:
+
+    def __init__(self):
+        pass
+
+    # --- 원본과 동일: from_civitai ---
+    def from_civitai(self, state_dict):
+        state_dict_ = {}
+        if 'model_state' in state_dict:
+            state_dict = state_dict['model_state']
+        for name in state_dict:
+            state_dict_['model.' + name] = state_dict[name]
+        return state_dict_
+
+    # [NEW - oliviaa] KinemaDAE 학습 체크포인트에서 로드
+    # 체크포인트 구조: {"state_dict": {"gen_model": {...}}, "ema_state_dict": {...}}
+    def from_kinemadae(self, state_dict):
+        if "state_dict" in state_dict and "gen_model" in state_dict["state_dict"]:
+            raw = state_dict["state_dict"]["gen_model"]
+        elif "gen_model" in state_dict:
+            raw = state_dict["gen_model"]
+        else:
+            raw = state_dict
+        state_dict_ = {}
+        for name in raw:
+            state_dict_["model." + name] = raw[name]
+        return state_dict_
+
+
+# ---------------------------------------------------------------------------
+# [NEW - oliviaa] KinemaDAE VAE 체크포인트 로더
+# ---------------------------------------------------------------------------
+def load_kinemadae_vae(
+    checkpoint_path=None,
+    pretrained_path=None,
+    z_dim=16,
+    add_encoder_stages=None,
+    add_decoder_stages=None,
+    device="cpu",
+    dtype=torch.float32,
+):
+    """Load a KinemaDAEVideoVAE from a KinemaDAE training checkpoint.
+
+    Parameters
+    ----------
+    checkpoint_path : str
+        Path to a KinemaDAE .ckpt file (e.g. checkpoint-17000.ckpt).
+    pretrained_path : str, optional
+        Path to original Wan2.1_VAE.pth to load base weights first.
+    """
+    logging.info(f"[KinemaDAE] Building KinemaDAEVideoVAE (z_dim={z_dim})")
+    vae = KinemaDAEVideoVAE(
+        z_dim=z_dim,
+        add_encoder_stages=add_encoder_stages,
+        add_decoder_stages=add_decoder_stages,
+    )
+    converter = KinemaDAEVideoVAEStateDictConverter()
+
+    # 1) pretrained base weights 로드 (add_stage 키는 missing 허용)
+    if pretrained_path is not None:
+        logging.info(f"[KinemaDAE] Loading pretrained base weights from {pretrained_path}")
+        base_sd = torch.load(pretrained_path, map_location="cpu", weights_only=False)
+        base_sd = converter.from_civitai(base_sd)
+        missing, unexpected = vae.load_state_dict(base_sd, strict=False)
+        logging.info(f"[KinemaDAE]   Base: {len(missing)} missing (expected for add_stages), "
+                     f"{len(unexpected)} unexpected")
+
+    # 2) KinemaDAE 체크포인트 로드 (add_stage 포함) — None이면 base VAE만 사용
+    if checkpoint_path is not None:
+        logging.info(f"[KinemaDAE] Loading KinemaDAE checkpoint from {checkpoint_path}")
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        ckpt_sd = converter.from_kinemadae(ckpt)
+
+        # 3) EMA weights 있으면 병합 (EMA가 더 안정적)
+        ema_sd = ckpt.get("ema_state_dict", {})
+        if ema_sd:
+            logging.info(f"[KinemaDAE]   Found EMA weights — merging into checkpoint")
+            for k, v in ema_sd.items():
+                ckpt_sd["model." + k] = v
+
+        missing, unexpected = vae.load_state_dict(ckpt_sd, strict=False)
+        logging.info(f"[KinemaDAE]   KinemaDAE ckpt: {len(missing)} missing, {len(unexpected)} unexpected")
+        if missing:
+            logging.warning(f"[KinemaDAE]   Missing keys: {missing[:10]}{'...' if len(missing) > 10 else ''}")
+    else:
+        logging.info(f"[KinemaDAE] checkpoint_path=None — base pretrained VAE only")
+
+    vae = vae.to(device=device, dtype=dtype)
+    vae.eval()
+    return vae
+
+
+# ---------------------------------------------------------------------------
+# [NEW - oliviaa] KinemaDAEGeopriorVideoVAE
+# geoprior 모델 (dual_branch, prior_encoder 포함)을 WanVideoVAE 인터페이스로 래핑.
+# encode() → cat([z_main, z_prior]) 반환, decode()는 이 concatenated z를 입력받음.
+# scale=None 사용 (eval 목적, DiT normalization 불필요).
+# ---------------------------------------------------------------------------
+class KinemaDAEGeopriorVideoVAE(nn.Module):
+
+    def __init__(self, model, zmain_stats_path=None, zprior_norm=True):
+        """model: _video_vae_geoprior()로 생성된 WanVAE_ (dual_branch=True or False)
+        zmain_stats_path: z_main 통계 json 파일. None이면 z_main normalize 안 함.
+        zprior_norm: z_prior를 pretrained 통계로 normalize.
+                     True: pretrained patchify copy init일 때 (nopatchify).
+                     False: alignment 학습된 patchify 로드할 때 (raw로 학습됨)."""
+        super().__init__()
+        self.model = model
+        _temperal_downsample = [False, True, True]
+        _dim_mult = [1, 2, 4, 4]
+        add_enc = getattr(model, 'encoder', None)
+        add_enc_stages = getattr(add_enc, 'add_downsamples', None)
+        self.temporal_factor = _compute_temporal_factor(
+            _temperal_downsample,
+            [{"mode": "downsample3d"}] if (add_enc_stages and len(list(add_enc_stages.parameters())) > 0) else None
+        )
+        self.upsampling_factor = _compute_spatial_factor(
+            _dim_mult,
+            [{"mode": "downsample3d"}] if (add_enc_stages and len(list(add_enc_stages.parameters())) > 0) else None
+        )
+        self.z_dim = model.z_dim
+        self.prior_z_dim = getattr(model, 'prior_z_dim', 16)
+        # dual_branch=False면 prior 없으므로 latent_channels = z_dim만
+        if getattr(model, 'dual_branch', False):
+            self.latent_channels = model.z_dim + self.prior_z_dim  # DiT noise shape용: z_main + z_prior
+        else:
+            self.latent_channels = model.z_dim
+
+        # [NEW - oliviaa] z_prior scale normalization
+        self._zprior_norm = zprior_norm
+        if zprior_norm:
+            _prior_mean = [-0.7571, -0.7089, -0.9113,  0.1075, -0.1745,  0.9653, -0.1517,  1.5508,
+                            0.4134, -0.0715,  0.5517, -0.3632, -0.1922, -0.9497,  0.2503, -0.2921]
+            _prior_std  = [ 2.8184,  1.4541,  2.3275,  2.6558,  1.2196,  1.7708,  2.6052,  2.0743,
+                            3.2687,  2.1526,  2.8652,  1.5579,  1.6382,  1.1253,  2.8251,  1.9160]
+            self.register_buffer('prior_mean',    torch.tensor(_prior_mean))
+            self.register_buffer('prior_inv_std', torch.tensor([1.0 / s for s in _prior_std]))
+            logging.info(f"[GeopriorVAE] z_prior normalization: ON (pretrained stats)")
+        else:
+            logging.info(f"[GeopriorVAE] z_prior normalization: OFF (raw)")
+
+        # [Modified - oliviaa] z_main normalization: json에서 동적 로드 또는 비활성화
+        self._zmain_norm = False
+        if zmain_stats_path is not None:
+            import json as _json
+            with open(zmain_stats_path) as f:
+                _stats = _json.load(f)
+            self.register_buffer('main_mean', torch.tensor(_stats['mean']))
+            self.register_buffer('main_inv_std', torch.tensor(_stats['inv_std']))
+            self._zmain_norm = True
+            logging.info(f"[GeopriorVAE] z_main normalization loaded from {zmain_stats_path}")
+        else:
+            logging.info(f"[GeopriorVAE] z_main normalization disabled (raw)")
+
+    @property
+    def _dtype(self):
+        return next(self.model.parameters()).dtype
+
+    def _encode_prior_full(self, video):
+        """Prior encoder를 full resolution input에 대해 실행 (z_main과 동일 T'/H'/W').
+        _encode_prior()는 input을 2x downsample 후 encoding하므로 shape mismatch 발생.
+        eval inference에서는 prior encoder를 main encoder와 동일한 iteration 방식으로 직접 실행.
+        """
+        model = self.model
+        tf = 1
+        for td in model.temperal_downsample:
+            if td:
+                tf *= 2
+        t = video.shape[2]
+        prior_feat_map = [None] * model._cached_prior_conv_num
+        iter_ = 1 + (t - 1) // tf
+        out = None
+        for i in range(iter_):
+            prior_idx = [0]
+            if i == 0:
+                chunk = model.prior_encoder(video[:, :, :1, :, :],
+                                            feat_cache=prior_feat_map, feat_idx=prior_idx)
+                out = chunk
+            else:
+                chunk = model.prior_encoder(video[:, :, 1 + tf * (i - 1):1 + tf * i, :, :],
+                                            feat_cache=prior_feat_map, feat_idx=prior_idx)
+                out = torch.cat([out, chunk], dim=2)
+        mu_prior, _ = model.prior_conv1(out).chunk(2, dim=1)
+        # Apply same scale normalization as original Wan2.1 VAE
+        mu_prior = (mu_prior - self.prior_mean.view(1, -1, 1, 1, 1).to(mu_prior)) * self.prior_inv_std.view(1, -1, 1, 1, 1).to(mu_prior)
+        return mu_prior  # (1, prior_z_dim, T', H', W') — same T'/H'/W' as z_main
+
+    def single_encode(self, video, device):
+        """encode → z_main (dual_branch=False) or cat([z_main, z_prior]) (dual_branch=True).
+
+        주의: _encode_prior()는 input을 2x avg_pool 후 prior encoder 실행.
+        add_encoder_stages에 downsample3d가 있어 tf_main=8일 때:
+          z_main T' = 1+(17-1)//8 = 3
+          _encode_prior: T_sub=9, tf_prior=4 → T'_prior = 1+(9-1)//4 = 3  ← 일치
+        add_encoder_stages 없이 tf_main=4일 때: T'=5 vs T'_prior=3 → mismatch.
+        """
+        video = video.to(device=device, dtype=self._dtype)
+        with torch.no_grad():
+            mu_main, _ = self.model.encode(video, scale=None)                       # (1, z_dim, T', H', W')
+            if self._zmain_norm:
+                z_main = (mu_main - self.main_mean.view(1, -1, 1, 1, 1).to(mu_main)) * self.main_inv_std.view(1, -1, 1, 1, 1).to(mu_main)
+            else:
+                z_main = mu_main
+            if getattr(self.model, 'dual_branch', False):
+                z_prior = self.model._encode_prior(video)                           # (1, prior_z_dim, T', H', W')
+                if self._zprior_norm:
+                    z_prior = (z_prior - self.prior_mean.view(1, -1, 1, 1, 1).to(z_prior)) * self.prior_inv_std.view(1, -1, 1, 1, 1).to(z_prior)
+                return torch.cat([z_main, z_prior], dim=1)                          # (1, z_dim+prior_z_dim, T', H', W')
+        return z_main                                                               # (1, z_dim, T', H', W')
+
+    def single_decode(self, hidden_state, device):
+        """hidden_state: z_main or cat([z_main, z_prior]) depending on dual_branch."""
+        hidden_state = hidden_state.to(device=device, dtype=self._dtype)
+        if not getattr(self.model, 'dual_branch', False):
+            hidden_state = hidden_state[:, :self.model.z_dim]   # z_main만 사용
+        else:
+            # decode 전 inverse normalize
+            z_main  = hidden_state[:, :self.z_dim]
+            z_prior = hidden_state[:, self.z_dim:]
+            if self._zmain_norm:
+                z_main = z_main / self.main_inv_std.view(1, -1, 1, 1, 1).to(z_main) \
+                         + self.main_mean.view(1, -1, 1, 1, 1).to(z_main)
+            if self._zprior_norm:
+                z_prior = z_prior / self.prior_inv_std.view(1, -1, 1, 1, 1).to(z_prior) \
+                          + self.prior_mean.view(1, -1, 1, 1, 1).to(z_prior)
+            hidden_state = torch.cat([z_main, z_prior], dim=1)
+        video = self.model.decode(hidden_state, scale=None)
+        return video.clamp_(-1, 1).float()
+
+    def encode(self, videos, device, tiled=False, tile_size=(34, 34), tile_stride=(18, 16)):
+        videos = [v.to("cpu") for v in videos]
+        hidden_states = []
+        for video in videos:
+            video = video.unsqueeze(0)
+            hidden_state = self.single_encode(video, device)
+            hidden_states.append(hidden_state.squeeze(0))
+        return torch.stack(hidden_states)
+
+    def decode(self, hidden_states, device, tiled=False, tile_size=(34, 34), tile_stride=(18, 16)):
+        hidden_states = [h.to("cpu") for h in hidden_states]
+        videos = []
+        for hidden_state in hidden_states:
+            hidden_state = hidden_state.unsqueeze(0)
+            video = self.single_decode(hidden_state, device)
+            videos.append(video.squeeze(0))
+        return torch.stack(videos)
+
+
+def load_kinemadae_geoprior_vae(
+    checkpoint_path,
+    pretrained_path,
+    z_dim=32,
+    prior_z_dim=16,
+    add_encoder_stages=None,
+    add_decoder_before_head_stages=None,
+    no_expand_conv2=True,
+    expand_encoder_head=False,
+    no_dual_branch=False,
+    device='cpu',
+    dtype=torch.float32,
+    zmain_stats_path=None,
+    zprior_norm=True,
+):
+    """Load KinemaDAEGeopriorVideoVAE from a geoprior training checkpoint.
+
+    Parameters match train_causalvae_geoprior.py script arguments.
+    Uses EMA weights when available.
+    """
+    logging.info(f"[GeopriorVAE] Building model (z_dim={z_dim}, prior_z_dim={prior_z_dim})")
+
+    # Build model with pretrained init via _video_vae_geoprior
+    model = _video_vae_geoprior(
+        pretrained_path=pretrained_path,
+        z_dim=z_dim,
+        device='cpu',
+        add_encoder_stages=add_encoder_stages,
+        add_decoder_before_head_stages=add_decoder_before_head_stages,
+        dual_branch=not no_dual_branch,
+        subsample_mode='avg_pool',
+        prior_z_dim=prior_z_dim,
+        expand_conv2=not no_expand_conv2,
+        expand_encoder_head=expand_encoder_head,
+    )
+
+    # Load training checkpoint (prefer EMA)
+    if checkpoint_path is not None:
+        logging.info(f"[GeopriorVAE] Loading checkpoint from {checkpoint_path}")
+        ckpt = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+
+        # EMA weights preferred
+        ema_sd = ckpt.get('ema_state_dict', {})
+        if ema_sd:
+            logging.info(f"[GeopriorVAE] Using EMA weights")
+            sd = ema_sd
+        elif 'state_dict' in ckpt and 'gen_model' in ckpt['state_dict']:
+            sd = ckpt['state_dict']['gen_model']
+        else:
+            sd = ckpt
+
+        # Strip 'module.' prefix from DDP-wrapped checkpoints
+        sd = {(k[len('module.'):] if k.startswith('module.') else k): v for k, v in sd.items()}
+        # Strip 'vae.' prefix from GeopriorDiTAlignModel-wrapped checkpoints
+        sd = {(k[len('vae.'):] if k.startswith('vae.') else k): v for k, v in sd.items()}
+
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        logging.info(f"[GeopriorVAE] {len(missing)} missing, {len(unexpected)} unexpected")
+        if missing:
+            logging.warning(f"[GeopriorVAE] Missing: {missing[:5]}{'...' if len(missing) > 5 else ''}")
+
+    vae = KinemaDAEGeopriorVideoVAE(model, zmain_stats_path=zmain_stats_path, zprior_norm=zprior_norm)
+    vae = vae.to(device=device, dtype=dtype).eval()
+    return vae

@@ -1,0 +1,44 @@
+# KinemaDAE_0516 requirements
+# Tested on Python 3.11.10 + CUDA 12.4
+#
+# Install PyTorch FIRST (CUDA-matched wheels, NOT via this file):
+#   pip install torch==2.5.1+cu124 torchvision==0.20.1+cu124 torchaudio==2.5.1+cu124 \
+#       --index-url https://download.pytorch.org/whl/cu124
+#
+# Then: pip install -r requirements.txt
+
+# Core DL / training
+accelerate==1.13.0
+einops==0.8.2
+safetensors==0.7.0
+peft==0.13.2
+transformers==4.51.3
+diffusers==0.29.0
+modelscope          # used by vendored DiffSynth-Studio loader
+lpips               # used by train_causalvae_geoprior_dit_align.py import check
+
+# DiffSynth-Studio runtime deps
+sentencepiece
+ftfy
+datasets
+protobuf
+
+# Logging / experiment tracking
+wandb==0.25.1
+moviepy             # required by wandb.Video for video logging
+colorlog==6.10.1
+tqdm==4.66.5
+
+# Video / image I/O
+decord==0.6.0
+opencv-python==4.13.0.92
+imageio==2.37.3
+imageio-ffmpeg
+Pillow==10.2.0
+
+# Numerics / data
+numpy==2.1.2
+pandas==3.0.1
+
+# Misc
+requests
