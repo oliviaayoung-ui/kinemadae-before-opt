@@ -62,6 +62,25 @@ def build_model_paths(ckpt_dir):
     ]
 
 
+def inject_fresh_lora(pipe, lora_target_modules, lora_rank, torch_dtype):
+    """[NEW - oliviaa] Inject fresh LoRA without loading state. Mirrors load_lora_checkpoint inject portion.
+    LoRA params are kept in fp32 (DiffSynth upcast_dtype pattern) so GradScaler.unscale_ works."""
+    target_modules = lora_target_modules.split(",")
+    if len(target_modules) == 1:
+        target_modules = target_modules[0]
+    lora_config = LoraConfig(r=lora_rank, lora_alpha=lora_rank, target_modules=target_modules)
+    pipe.dit = inject_adapter_in_model(lora_config, pipe.dit)
+    pipe.dit.to(device=pipe.device, dtype=torch_dtype)
+    # [NEW - oliviaa] Upcast LoRA-only params to fp32 (DiffSynth `add_lora_to_model` upcast_dtype pattern).
+    # Required for AMP GradScaler.unscale_ (bf16 unsupported by _amp_foreach_non_finite_check_and_unscale_cuda).
+    n_upcasted = 0
+    for n, p in pipe.dit.named_parameters():
+        if "lora_" in n:
+            p.data = p.data.to(torch.float32)
+            n_upcasted += 1
+    logger.info(f"Fresh LoRA injected: rank={lora_rank}, targets={lora_target_modules}, upcasted {n_upcasted} LoRA params to fp32")
+
+
 def load_lora_checkpoint(pipe, checkpoint_path, lora_target_modules, lora_rank, torch_dtype):
     """[COPIED verbatim from inference_pretrained_abl.py:138-162]"""
     target_modules = lora_target_modules.split(",")
@@ -84,10 +103,12 @@ def load_lora_checkpoint(pipe, checkpoint_path, lora_target_modules, lora_rank, 
 
 
 def load_pipeline(ckpt_dir, device, lora_checkpoint=None,
-                  lora_target_modules="q,k,v,o,ffn.0,ffn.2", lora_rank=512):
+                  lora_target_modules="q,k,v,o,ffn.0,ffn.2", lora_rank=512,
+                  train_lora=False):
     """Pipeline 로드 + optional LoRA.
 
     [ADAPTED from inference_pretrained_abl.py:227-244]
+    [NEW - oliviaa] train_lora=True 시 fresh LoRA 주입 + LoRA params 만 trainable.
     """
     tokenizer_path = os.path.join(ckpt_dir, "google/umt5-xxl")
     model_paths = build_model_paths(ckpt_dir)
@@ -100,12 +121,15 @@ def load_pipeline(ckpt_dir, device, lora_checkpoint=None,
     if lora_checkpoint:
         logger.info(f"Loading LoRA from {lora_checkpoint}")
         load_lora_checkpoint(pipe, lora_checkpoint, lora_target_modules, lora_rank, torch.bfloat16)
+    elif train_lora:
+        inject_fresh_lora(pipe, lora_target_modules, lora_rank, torch.bfloat16)
     else:
         logger.info("No LoRA — pretrained DiT only")
 
     pipe.dit.eval()
-    for p in pipe.dit.parameters():
-        p.requires_grad = False
+    for n, p in pipe.dit.named_parameters():
+        # [NEW - oliviaa] LoRA params are trainable; everything else frozen
+        p.requires_grad = train_lora and ("lora_" in n)
     return pipe
 
 

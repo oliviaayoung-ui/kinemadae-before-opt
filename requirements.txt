@@ -9,6 +9,7 @@
 
 # Core DL / training
 accelerate==1.13.0
+deepspeed           # required for ZeRO-2/3 (Wan I2V-14B 학습 setup)
 einops==0.8.2
 safetensors==0.7.0
 peft==0.13.2

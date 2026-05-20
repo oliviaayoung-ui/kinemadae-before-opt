@@ -99,6 +99,46 @@ class CPUOffloadBlock(torch.autograd.Function):
         block.to('cpu')
         return x.grad, None, None, None, None, None
 
+
+class _AdaptiveWeightingFn(torch.autograd.Function):
+    """[NEW - oliviaa/dit_align] Single-backward adaptive weighting.
+    forward(x, y) → (x, y) — pass-through, but creates separate autograd nodes.
+    backward(grad_x, grad_y) → scales grad_y by alpha * ||grad_x|| / ||grad_y||
+    Usage: z_rec, z_align = _AdaptiveWeightingFn.apply(z, z, align_weight, eps)
+           rec_loss uses z_rec, align_loss uses z_align.
+    backward 1번으로 끝남 (retain_graph 불필요).
+    측정 위치 = output (Function 삽입 지점). w_at_weight 와는 일반적으로 다름.
+    """
+    @staticmethod
+    def forward(ctx, x, y, alpha, eps):
+        ctx.alpha = alpha
+        ctx.eps = eps
+        return x, y
+
+    @staticmethod
+    def backward(ctx, grad_x, grad_y):
+        if grad_x is None or grad_y is None:
+            return grad_x, grad_y, None, None
+        work_dtype = torch.promote_types(grad_y.dtype, torch.float32)
+        nx_sq = grad_x.detach().to(work_dtype).pow(2).sum()
+        ny_sq = grad_y.detach().to(work_dtype).pow(2).sum()
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(nx_sq, op=dist.ReduceOp.SUM)
+            dist.all_reduce(ny_sq, op=dist.ReduceOp.SUM)
+        alpha = ctx.alpha
+        if torch.is_tensor(alpha):
+            alpha = alpha.detach().to(nx_sq.dtype)
+        ratio = (nx_sq / ny_sq.clamp_min(ctx.eps)).sqrt()
+        c = (alpha * ratio).to(grad_y.dtype)
+        # adaptive weight 진단용 wandb 로깅 (rank 0 + 일부 step 만)
+        _AdaptiveWeightingFn._last_ratio = ratio.detach()
+        _AdaptiveWeightingFn._last_c = c.detach()
+        return grad_x, c * grad_y, None, None
+
+_AdaptiveWeightingFn._last_ratio = None
+_AdaptiveWeightingFn._last_c = None
+
+
 from torch.utils.data import DataLoader, DistributedSampler, Subset
 from PIL import Image
 import logging
@@ -172,10 +212,19 @@ class GeopriorDiTAlignModel(nn.Module):
                  decoder_noise_tau_main=0.0, decoder_noise_tau_prior=0.0,
                  decoder_noise_random_mode=True,
                  decoder_noise_warmup_steps=0,
-                 decoder_noise_warmup_power=1.0):
+                 decoder_noise_warmup_power=1.0,
+                 use_single_backward_adaptive=False,
+                 single_backward_alpha=1.0,
+                 single_backward_eps=1e-6):
         super().__init__()
         self.vae = vae
         self.normalize_zprior = normalize_zprior
+        # [NEW - oliviaa] Single-backward adaptive weighting (_AdaptiveWeightingFn)
+        # True → z_main 을 forward 에서 split, output-position ratio 로 1-backward adaptive
+        # False (default) → 기존 동작 (외부에서 2-backward 로 compute_adaptive_weight)
+        self.use_single_backward_adaptive = use_single_backward_adaptive
+        self.single_backward_alpha = single_backward_alpha
+        self.single_backward_eps = single_backward_eps
         if normalize_zprior:
             self.register_buffer('prior_mean', self._prior_mean.clone())
             self.register_buffer('prior_inv_std', self._prior_inv_std.clone())
@@ -232,9 +281,18 @@ class GeopriorDiTAlignModel(nn.Module):
         with torch.no_grad():
             z_prior = self.vae._encode_prior(x)
             z_prior = self._norm_zprior(z_prior)
+        # [NEW - oliviaa] Single-backward adaptive: z_main 을 두 autograd 노드로 split.
+        # rec 경로는 z_main_rec, align 경로는 z_main_align_src 사용.
+        # backward 시 Function 이 둘의 grad ratio 로 align 쪽 scaling.
+        if self.use_single_backward_adaptive:
+            z_main_rec, z_main_align_src = _AdaptiveWeightingFn.apply(
+                z_main, z_main, self.single_backward_alpha, self.single_backward_eps)
+        else:
+            z_main_rec = z_main
+            z_main_align_src = z_main
         # [NEW - oliviaa] alignment 경로: z_main을 정규화 (변종 B)
         # decode 경로는 여전히 raw z_main 사용 (VAE 사전학습 호환)
-        z_main_align = self._norm_zmain(z_main)
+        z_main_align = self._norm_zmain(z_main_align_src)
         z_cat = torch.cat([z_main_align, z_prior], dim=1)
 
         # [NEW - oliviaa] RAE-style decoder noise augmentation
@@ -275,12 +333,14 @@ class GeopriorDiTAlignModel(nn.Module):
 
             # z_main
             if tau_main_eff > 0 and self.normalize_zmain:
+                # decoder 경로용 normalized z_main 별도 계산 (rec 그래프 분리)
+                z_main_align_for_dec = self._norm_zmain(z_main_rec)
                 sigma_m = tau_main_eff * torch.rand(
                     (B, 1, 1, 1, 1), device=device, dtype=dtype) * apply_main
-                z_main_align_noisy = z_main_align + sigma_m * torch.randn_like(z_main_align)
+                z_main_align_noisy = z_main_align_for_dec + sigma_m * torch.randn_like(z_main_align_for_dec)
                 z_main_dec = self._denorm_zmain(z_main_align_noisy)
             else:
-                z_main_dec = z_main
+                z_main_dec = z_main_rec
 
             # z_prior
             if tau_prior_eff > 0 and self.normalize_zprior:
@@ -293,8 +353,8 @@ class GeopriorDiTAlignModel(nn.Module):
 
             z_cat_raw = torch.cat([z_main_dec, z_prior_dec], dim=1)
         else:
-            # decode에는 raw z_main + raw z_prior 필요
-            z_cat_raw = torch.cat([z_main, self._denorm_zprior(z_prior)], dim=1)
+            # decode에는 raw z_main + raw z_prior 필요 (rec 경로용 z_main_rec 사용)
+            z_cat_raw = torch.cat([z_main_rec, self._denorm_zprior(z_prior)], dim=1)
         recon = self.vae.decode(z_cat_raw, scale=None)
         return recon, mu, log_var, z_cat
 
@@ -348,12 +408,13 @@ def compute_alignment_loss(features_stu, features_ref, grid_stu, grid_ref,
     return total, per_layer
 
 
-def compute_adaptive_weight(rec_loss, align_loss, last_layer, max_weight=1e4):
+def compute_adaptive_weight(rec_loss, align_loss, last_layer, max_weight=1e4, last_layer_output=None):
     """[NEW - oliviaa/dit_align] Adaptive weight for alignment loss.
     GAN adaptive weight 와 동일 패턴 (perceptual_loss.py 참고).
     w = ||∂rec_loss/∂last_layer|| / ||∂align_loss/∂last_layer||
     → align_loss 가 rec_loss 와 같은 스케일로 gradient 기여하도록 자동 조정.
     max_weight: 상한 clamp. 0 이하이면 clamp 없음.
+    [NEW] last_layer_output: optional output tensor. 주어지면 output 위치에서도 ratio 측정 후 반환 (logging 용).
     """
     rec_grads = torch.autograd.grad(rec_loss, last_layer, retain_graph=True)[0]
     align_grads = torch.autograd.grad(align_loss, last_layer, retain_graph=True)[0]
@@ -361,7 +422,32 @@ def compute_adaptive_weight(rec_loss, align_loss, last_layer, max_weight=1e4):
     w_unclamped = w.detach()
     if max_weight > 0:
         w = w.clamp(0.0, max_weight)
-    return w.detach(), w_unclamped
+    # [NEW - oliviaa] output 위치 측정 (logging only, 학습엔 안 씀)
+    # last_layer_output: list of encoder.head[-1] output chunks (grad-on only).
+    # Chunk i 별 grad norm 의 quadratic sum = 전체 output concat 의 grad norm 과 동일.
+    w_at_output = None
+    if last_layer_output is not None and len(last_layer_output) > 0:
+        if not hasattr(compute_adaptive_weight, "_dbg_logged"):
+            compute_adaptive_weight._dbg_logged = True
+            print(f"[DBG] last_layer_output: {len(last_layer_output)} chunks, "
+                  f"shapes={[tuple(t.shape) for t in last_layer_output]}, "
+                  f"requires_grad={[t.requires_grad for t in last_layer_output]}", flush=True)
+        try:
+            rec_gs = torch.autograd.grad(rec_loss, last_layer_output, retain_graph=True)
+            align_gs = torch.autograd.grad(align_loss, last_layer_output, retain_graph=True)
+            rec_sq = sum(g.float().pow(2).sum() for g in rec_gs)
+            align_sq = sum(g.float().pow(2).sum() for g in align_gs)
+            w_at_output = (rec_sq.sqrt() / (align_sq.sqrt() + 1e-6)).detach()
+        except Exception as _e:
+            if not hasattr(compute_adaptive_weight, "_err_logged"):
+                compute_adaptive_weight._err_logged = True
+                print(f"[w_at_output] autograd.grad failed: {type(_e).__name__}: {_e}", flush=True)
+            w_at_output = None
+    else:
+        if not hasattr(compute_adaptive_weight, "_none_logged"):
+            compute_adaptive_weight._none_logged = True
+            print(f"[w_at_output] last_layer_output empty — hook 가 grad-on capture 못 함", flush=True)
+    return w.detach(), w_unclamped, w_at_output
 
 
 def create_student_patchify(dit, in_channels=104, init_mode='zero', mask_init='zero', mask_mode='single8'):
@@ -873,14 +959,18 @@ def train(args):
     dit = None
     student_patchify = None
     if args.align_weight > 0:
+        # [NEW - oliviaa] Optional fresh LoRA on shared DiT. load_pipeline 가 freeze 로직 책임.
+        _use_teacher_lora = bool(args.teacher_lora_target_modules)
         dit_pipe = load_pipeline(
             args.dit_ckpt_dir, f"cuda:{rank}",
-            lora_checkpoint=None,  # pretrained DiT (no LoRA)
+            lora_checkpoint=None,
+            lora_target_modules=args.teacher_lora_target_modules or "q,k,v,o,ffn.0,ffn.2",
+            lora_rank=args.teacher_lora_rank,
+            train_lora=_use_teacher_lora,
         )
-        dit = dit_pipe.dit  # WanModel — frozen
+        dit = dit_pipe.dit  # WanModel — frozen except LoRA (if train_lora)
         dit.eval()
-        for p in dit.parameters():
-            p.requires_grad = False
+        # freeze 는 load_pipeline 안에서 처리됨 (LoRA params 만 requires_grad=True)
 
     # Student patchify (FSDP 전에 생성 — pretrained weight 복사 필요)
     if args.align_weight > 0:
@@ -1010,6 +1100,37 @@ def train(args):
             torch.cuda.empty_cache()
             if global_rank == 0:
                 logger.info("T5 offloaded to CPU. freed ~10GB VRAM")
+        # [NEW - oliviaa] T5 FSDP2 sharding — caption mode 에서 T5 가 GPU 상주해야 할 때
+        #   T5-XXL ~11GB 를 N rank 로 분산해서 rank 당 ~11/N GB
+        #   frozen + forward only 라 결과 수치적 동일 (sharded gather → compute → reshard)
+        if getattr(args, 't5_fsdp2', False):
+            assert HAS_FSDP2, "T5 FSDP v2 requires PyTorch 2.0+"
+            assert dit_pipe.text_encoder is not None, "T5 not loaded (t5_offload 와 충돌)"
+            _t5_mp = MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+            )
+            _t5_kw = dict(mp_policy=_t5_mp, reshard_after_forward=True)
+            # block-level shard (메모리 더 잘게)
+            _t5_enc = dit_pipe.text_encoder
+            _t5_blocks = None
+            for _attr in ('blocks', 'block', 'layers'):
+                if hasattr(_t5_enc, _attr):
+                    _t5_blocks = getattr(_t5_enc, _attr)
+                    break
+                # T5 는 보통 encoder.block (HF) 또는 .blocks (umt5) 구조
+                if hasattr(_t5_enc, 'encoder') and hasattr(_t5_enc.encoder, _attr):
+                    _t5_blocks = getattr(_t5_enc.encoder, _attr)
+                    break
+            if _t5_blocks is not None:
+                for blk in _t5_blocks:
+                    fully_shard(blk, **_t5_kw)
+            fully_shard(_t5_enc, **_t5_kw)
+            torch.cuda.empty_cache()
+            if global_rank == 0:
+                _mem_after_t5 = torch.cuda.memory_allocated(rank) / 1e9
+                logger.info(f"T5 wrapped with FSDP v2 ({'block-level + outer' if _t5_blocks else 'outer only'}, {len(_t5_blocks) if _t5_blocks else '?'} blocks)")
+                logger.info(f"  GPU {rank} memory after T5 FSDP: allocated={_mem_after_t5:.2f}GB")
         if global_rank == 0:
             logger.info(f"DiT loaded. student_patchify in_channels={student_patchify.in_channels}")
             logger.info(f"DiT blocks: {len(dit.blocks)}, dim={dit.dim}")
@@ -1039,6 +1160,9 @@ def train(args):
         decoder_noise_random_mode=getattr(args, 'decoder_noise_random_mode', True),
         decoder_noise_warmup_steps=getattr(args, 'decoder_noise_warmup_steps', 0),
         decoder_noise_warmup_power=getattr(args, 'decoder_noise_warmup_power', 1.0),
+        use_single_backward_adaptive=getattr(args, 'use_single_backward_adaptive', False),
+        single_backward_alpha=getattr(args, 'align_weight', 1.0),
+        single_backward_eps=1e-6,
     )
 
     model = model.to(rank)
@@ -1158,6 +1282,12 @@ def train(args):
     param_groups = [{'params': vae_params, 'lr': args.lr}]
     if patchify_params:
         param_groups.append({'params': patchify_params, 'lr': args.patchify_lr})
+    # [NEW - oliviaa] Teacher DiT LoRA param group (별도 LR)
+    if args.align_weight > 0 and args.teacher_lora_target_modules and dit is not None:
+        lora_params = [p for n, p in dit.named_parameters() if p.requires_grad and "lora_" in n]
+        if lora_params:
+            param_groups.append({'params': lora_params, 'lr': args.teacher_lora_lr})
+            logger.info(f"Added teacher LoRA param group: {len(lora_params)} tensors, lr={args.teacher_lora_lr}")
     gen_optimizer = torch.optim.AdamW(param_groups, weight_decay=1e-4)
     disc_optimizer = torch.optim.AdamW(
         filter(lambda p: p.requires_grad, disc.module.discriminator.parameters()), lr=args.lr, weight_decay=0.01
@@ -1192,6 +1322,12 @@ def train(args):
         elif student_patchify is not None:
             logger.info("student_patchify state empty in resume ckpt → using fresh init")
         disc.module.load_state_dict(checkpoint["state_dict"]["dics_model"])
+        # [NEW - oliviaa] Restore teacher DiT LoRA state if present
+        _lora_state = checkpoint["state_dict"].get("teacher_dit_lora")
+        if _lora_state and args.teacher_lora_target_modules and dit is not None:
+            missing, unexpected = dit.load_state_dict(_lora_state, strict=False)
+            logger.info(f"Loaded teacher_dit_lora from resume ckpt ({len(_lora_state)} keys, "
+                        f"missing={len(missing)}, unexpected={len(unexpected)})")
         scaler.load_state_dict(checkpoint["scaler_state"])
         # [NEW - oliviaa] trainable params가 바뀐 경우 optimizer state 크기 불일치 → skip
         try:
@@ -1230,6 +1366,24 @@ def train(args):
     align_last_layer = model.module.vae.encoder.head[-1].weight
     if global_rank == 0:
         logger.info(f"Align adaptive weight last_layer: encoder.head[-1]")
+    # [NEW - oliviaa] encoder.head[-1] 의 output tensor 캡쳐용 forward hook
+    # (compute_adaptive_weight 가 output 위치 ratio 도 측정하도록 — logging only)
+    # 주의: main encoder 는 1 step 에 여러 번 호출됨
+    #  - student VAE forward (grad-on, temporal chunk 별로 N회)
+    #  - I2V 첫프레임 image_z_cat 인코딩 (no_grad, line 1543)
+    # → grad-on chunk 만 누적했다가 compute_adaptive_weight 직전에 스냅샷.
+    _captured_head_outs = []
+    _capture_counter = {'n': 0}
+    def _capture_head_output(_m, _inp, out):
+        _capture_counter['n'] += 1
+        if _capture_counter['n'] <= 5:  # 처음 5번만 출력 (디버그)
+            print(f"[HOOK] capture #{_capture_counter['n']}: requires_grad={out.requires_grad}, "
+                  f"grad_fn={'yes' if out.grad_fn is not None else 'no'}, shape={tuple(out.shape)}", flush=True)
+        if out.requires_grad:
+            _captured_head_outs.append(out)
+    model.module.vae.encoder.head[-1].register_forward_hook(_capture_head_output)
+    # weight 의 requires_grad 도 확인
+    print(f"[INIT] encoder.head[-1].weight.requires_grad={model.module.vae.encoder.head[-1].weight.requires_grad}", flush=True)
 
     # Training loop
     logger.info("Prepared!")
@@ -1564,14 +1718,32 @@ def train(args):
                         )
 
                 # Total loss = AE + alignment
-                if args.align_adaptive_weight and args.align_weight > 0 and align_loss.item() > 0:
-                    w_adaptive, w_unclamped = compute_adaptive_weight(
+                # [NEW - oliviaa] single-backward 모드: _AdaptiveWeightingFn 이 model forward 안에서
+                # z_main 을 split 했으므로 backward 가 자동으로 ratio scaling 적용. compute_adaptive_weight 호출 불필요.
+                if getattr(args, 'use_single_backward_adaptive', False) and args.align_weight > 0 and align_loss.item() > 0:
+                    _captured_head_outs.clear()  # hook 누적 청소만
+                    # Function 이 backward 에서 grad_y *= alpha * ratio 적용. loss 식에선 그냥 더하면 됨.
+                    total_loss = g_loss + align_loss
+                    # 진단용: Function 이 마지막 backward 에서 기록한 ratio/c (값은 직전 step 의 것)
+                    _last_ratio_t = _AdaptiveWeightingFn._last_ratio
+                    _last_c_t = _AdaptiveWeightingFn._last_c
+                    w_adaptive = (_last_c_t.float().detach().cpu() if _last_c_t is not None else torch.tensor(args.align_weight))
+                    w_unclamped = (_last_ratio_t.float().detach().cpu() if _last_ratio_t is not None else torch.tensor(1.0))
+                    w_at_output = w_unclamped
+                elif args.align_adaptive_weight and args.align_weight > 0 and align_loss.item() > 0:
+                    # [NEW - oliviaa] grad-on encoder.head outputs (student VAE chunk 별)
+                    _head_chunks = list(_captured_head_outs)
+                    _captured_head_outs.clear()
+                    w_adaptive, w_unclamped, w_at_output = compute_adaptive_weight(
                         g_loss, align_loss, align_last_layer,
-                        max_weight=args.adaptive_max_weight)
+                        max_weight=args.adaptive_max_weight,
+                        last_layer_output=_head_chunks)
                     total_loss = g_loss + args.align_weight * w_adaptive * align_loss
                 else:
                     w_adaptive = torch.tensor(1.0)
                     w_unclamped = torch.tensor(1.0)
+                    w_at_output = None
+                    _captured_head_outs.clear()
                     total_loss = g_loss + args.align_weight * align_loss
 
                 # [NEW - oliviaa/dit_align] gradient accumulation 지원
@@ -1657,6 +1829,8 @@ def train(args):
                     _loss_accum["total_loss"] += total_loss.item() / _accum
                     _loss_accum["align_w_adaptive"] = w_adaptive.item()
                     _loss_accum["align_w_unclamped"] = w_unclamped.item()
+                    # [NEW - oliviaa] output 위치 측정값 로깅용
+                    _loss_accum["align_w_at_output"] = w_at_output.item() if w_at_output is not None else 0.0
 
                 # accum=1 이면 매 step 로깅, accum>1 이면 optimizer step 시에만 로깅
                 _should_log = global_rank == 0 and current_step % args.log_steps == 0
@@ -1701,6 +1875,8 @@ def train(args):
                     wandb.log({"train/align_loss": _al}, step=optimizer_step)
                     wandb.log({"train/align_w_adaptive": _aw}, step=optimizer_step)
                     wandb.log({"train/align_w_unclamped": _loss_accum.get("align_w_unclamped", _aw)}, step=optimizer_step)
+                    # [NEW - oliviaa] output 위치 측정 (logging only)
+                    wandb.log({"train/align_w_at_output": _loss_accum.get("align_w_at_output", 0.0)}, step=optimizer_step)
                     wandb.log({"train/align_loss_weighted": (args.align_weight * _aw * _al)}, step=optimizer_step)
                     wandb.log({"train/total_loss": _tl}, step=optimizer_step)
                     for layer_name, layer_loss in align_per_layer.items():
@@ -1805,7 +1981,11 @@ def train(args):
                         )
                     logger.info(f"{name} Validation done.")
 
-            if optimizer_step % args.eval_steps == 0 or optimizer_step == 1:
+            # [NEW - oliviaa] --no_initial_eval 로 학습 초기 (optimizer_step ∈ {0, 1}) eval 끔.
+            # optimizer_step==0 은 grad_accum 진행 중 micro-batch 마다 트리거되어서 매번 eval 돌게 됨 → 핵심 skip 대상.
+            _is_initial_eval = (optimizer_step == 0 or optimizer_step == 1)
+            _skip_initial = _is_initial_eval and getattr(args, 'no_initial_eval', False)
+            if (optimizer_step % args.eval_steps == 0 or _is_initial_eval) and not _skip_initial:
                 if global_rank == 0:
                     logger.info("Starting validation...")
                 valid_model(model)
@@ -1837,6 +2017,11 @@ def train(args):
                         "gen_model": model.module.state_dict(),
                         "student_patchify": student_patchify.state_dict() if student_patchify is not None else {},
                         "dics_model": disc.module.state_dict(),
+                        # [NEW - oliviaa] Teacher DiT LoRA state (only "lora_" keys)
+                        "teacher_dit_lora": (
+                            {n: v for n, v in dit.state_dict().items() if "lora_" in n}
+                            if (args.teacher_lora_target_modules and dit is not None) else {}
+                        ),
                     },
                     scaler.state_dict(),
                     ddp_sampler.state_dict(),
@@ -1934,6 +2119,8 @@ def main():
 
     # Validation
     parser.add_argument("--eval_steps", type=int, default=1000, help="")
+    parser.add_argument("--no_initial_eval", action="store_true",
+                        help="Skip the initial evaluation at optimizer_step==1 (정규 eval_steps 는 유지)")
     parser.add_argument("--eval_video_path", type=str, default=None, help="")
     parser.add_argument("--eval_num_frames", type=int, default=17, help="")
     parser.add_argument("--eval_resolution", type=int, default=256, help="")
@@ -1972,6 +2159,13 @@ def main():
                         choices=["sum", "mean"], help="layer별 loss aggregation. sum: layer 합, mean: layer 평균")
     parser.add_argument("--patchify_lr", type=float, default=1e-4,
                         help="student patchify learning rate (separate from VAE lr)")
+    # [NEW - oliviaa] Teacher DiT LoRA (양쪽 trajectory 의 shared DiT 에 inject)
+    parser.add_argument("--teacher_lora_target_modules", type=str, default="",
+                        help="Comma-separated LoRA targets, e.g. 'q,k,v,o,k_img,v_img,ffn.0,ffn.2'. Empty = no LoRA.")
+    parser.add_argument("--teacher_lora_rank", type=int, default=128,
+                        help="LoRA rank for teacher DiT")
+    parser.add_argument("--teacher_lora_lr", type=float, default=1e-4,
+                        help="LoRA learning rate (separate param group)")
     parser.add_argument("--patchify_init", type=str, default="zero",
                         choices=["zero", "normal", "kaiming"],
                         help="추가 채널 초기화. zero: pretrained 동작 유지, normal: N(0,0.02), kaiming: Conv default")
@@ -2001,8 +2195,15 @@ def main():
                         help="adaptive weight 사용 (gradient ratio 로 스케일 자동 조정)")
     parser.add_argument("--no_align_adaptive_weight", dest="align_adaptive_weight", action="store_false",
                         help="adaptive weight 비활성화 (align_weight 를 직접 스케일로 사용)")
+    # [NEW - oliviaa] Single-backward adaptive weighting via _AdaptiveWeightingFn
+    # True → 모델 forward 에서 z_main split, output-position ratio 로 1-bwd adaptive (FSDP 호환)
+    # False (default) → 기존 2-backward (autograd.grad) + retain_graph 방식 (production 안전)
+    parser.add_argument("--use_single_backward_adaptive", action="store_true",
+                        help="z_main 을 _AdaptiveWeightingFn 으로 split 해 single-backward adaptive. compute_adaptive_weight 호출 생략.")
     parser.add_argument("--t5_offload", action="store_true",
                         help="null text 계산 후 T5 를 CPU 로 offload. ~10GB VRAM 절약 (caption mode에서는 무시)")
+    parser.add_argument("--t5_fsdp2", action="store_true",
+                        help="T5 (text encoder) 를 FSDP v2 로 샤딩. caption mode 에서 T5 GPU 상주 시 N rank 에 분산. multi-GPU 환경에서만 의미 있음.")
     parser.add_argument("--normalize_zprior", action="store_true",
                         help="z_prior를 pretrained 통계로 normalize. teacher z_ref와 scale 일치.")
     parser.add_argument("--freeze_patchify_zprior", action="store_true",
